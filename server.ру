@@ -1,0 +1,398 @@
+#!/usr/bin/env python3
+"""DUSTUPGRADE: Telegram Mini App server and bot in one file (standard library only).
+
+Environment variables:
+  BOT_TOKEN          token from @BotFather
+  PUBLIC_URL         https:// address where this server is reachable (Telegram requires https)
+  PORT               port to listen on, default 8080
+  DB_PATH            SQLite file, default dustupgrade.db next to this file
+  RESET_UTC_OFFSET   hours from UTC for the daily reset, default 3 (Moscow)
+  NO_BOT=1           run only the web server
+
+Run:  BOT_TOKEN=... PUBLIC_URL=https://your.domain python3 server.py
+"""
+import os, json, hmac, hashlib, secrets, sqlite3, threading, time, math, traceback
+import urllib.request, urllib.parse
+import datetime as dt
+from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+BOT_TOKEN = os.environ.get('BOT_TOKEN', '').strip()
+PUBLIC_URL = os.environ.get('PUBLIC_URL', '').strip()
+PORT = int(os.environ.get('PORT', '8080'))
+DB_PATH = os.environ.get('DB_PATH', os.path.join(HERE, 'dustupgrade.db'))
+RESET_TZ = dt.timezone(dt.timedelta(hours=int(os.environ.get('RESET_UTC_OFFSET', '3'))))
+
+START_BAL = 0
+DAILY = 50
+MINP, MAXP = 1.0, 80.0
+SELL = 0.7
+EDGE = 0.95
+AUTH_MAX_AGE = 86400
+HISTORY_KEEP = 150
+
+# ---------- catalog: the server is the single source of truth for names and prices
+ADJ = ['Dust', 'Ash', 'Violet', 'Nocturne', 'Solar', 'Cobalt', 'Basalt', 'Indigo', 'Glacier', 'Mirage',
+       'Ember', 'Tidal', 'Moonglass', 'Gilded', 'Hollow', 'Prism', 'Starfall', 'Aurum', 'Obsidian', 'Halcyon',
+       'Pale', 'Rusted', 'Velvet', 'Iron', 'Lunar', 'Crimson', 'Frost', 'Ivory', 'Onyx', 'Amber', 'Echo']
+NOUN = [['Whisper', 'Fang', 'Hush', 'Nine', 'Flare', 'Viper'],
+        ['Drift', 'Rain', 'Choir', 'Crown', 'Cascade', 'Rustline'],
+        ['Needle', 'Spine', 'Verse', 'Lens', 'Oracle', 'Reach'],
+        ['Edge', 'Talon', 'Sickle', 'Reaper', 'Seam', 'Fang'],
+        ['Wraps', 'Grip', 'Weave', 'Mitts', 'Touch', 'Gauntlet'],
+        ['Charm', 'Sigil', 'Core', 'Crown', 'Ember', 'Relic']]
+CATS = ['Pistols', 'Rifles', 'Snipers', 'Knives', 'Gloves', 'Other']
+RARITY = ['Common', 'Uncommon', 'Rare', 'Epic', 'Legendary', 'Mythic']
+
+
+def _nice(v):
+    if v < 100: return math.floor(v + .5)
+    if v < 1000: return math.floor(v / 5 + .5) * 5
+    if v < 10000: return math.floor(v / 50 + .5) * 50
+    return math.floor(v / 250 + .5) * 250
+
+
+def build_catalog():
+    out, v, n, last = [], 15.0, 0, 0
+    while v <= 250000:
+        r = _nice(v)
+        if r > last:
+            c = n % 6
+            rar = 0 if r < 60 else 1 if r < 250 else 2 if r < 1000 else 3 if r < 5000 else 4 if r < 25000 else 5
+            out.append({'name': f'{ADJ[(n * 7) % len(ADJ)]} {NOUN[c][(n // 6) % 6]}', 'cat': c, 'rar': rar, 'price': r})
+            last = r
+            n += 1
+        v *= 1.1
+    return out
+
+
+CATALOG = build_catalog()
+
+
+def sell_value(k):
+    return math.floor(CATALOG[k]['price'] * SELL + .5)
+
+
+def item_name(k):
+    return CATALOG[k]['name']
+
+
+# ---------- Telegram login: the account is the Telegram user, no passwords
+def verify_init(init_data):
+    if not init_data or not BOT_TOKEN:
+        return None
+    try:
+        data = dict(urllib.parse.parse_qsl(init_data, keep_blank_values=True))
+        got = data.pop('hash', '')
+        check = '\n'.join(f'{k}={data[k]}' for k in sorted(data))
+        secret = hmac.new(b'WebAppData', BOT_TOKEN.encode(), hashlib.sha256).digest()
+        want = hmac.new(secret, check.encode(), hashlib.sha256).hexdigest()
+        if not hmac.compare_digest(want, got):
+            return None
+        if time.time() - int(data.get('auth_date', '0')) > AUTH_MAX_AGE:
+            return None
+        user = json.loads(data['user'])
+        return user if isinstance(user, dict) and 'id' in user else None
+    except Exception:
+        return None
+
+
+# ---------- database
+LOCK = threading.RLock()
+DB = sqlite3.connect(DB_PATH, check_same_thread=False)
+DB.row_factory = sqlite3.Row
+
+
+def init_db():
+    with LOCK:
+        DB.executescript('''
+        CREATE TABLE IF NOT EXISTS players(
+          id INTEGER PRIMARY KEY, name TEXT NOT NULL DEFAULT '', bal INTEGER NOT NULL DEFAULT 0, last_daily TEXT);
+        CREATE TABLE IF NOT EXISTS items(
+          uid INTEGER PRIMARY KEY AUTOINCREMENT, player INTEGER NOT NULL, k INTEGER NOT NULL);
+        CREATE INDEX IF NOT EXISTS items_p ON items(player);
+        CREATE TABLE IF NOT EXISTS history(
+          id INTEGER PRIMARY KEY AUTOINCREMENT, player INTEGER NOT NULL, t INTEGER NOT NULL,
+          type TEXT NOT NULL, text TEXT NOT NULL, amt INTEGER NOT NULL, extra TEXT);
+        CREATE INDEX IF NOT EXISTS hist_p ON history(player, id);
+        ''')
+        DB.commit()
+
+
+class tx:
+    """Every game operation runs inside one locked transaction: all or nothing."""
+    def __enter__(self):
+        LOCK.acquire()
+        return DB
+
+    def __exit__(self, et, ev, tb):
+        try:
+            DB.commit() if et is None else DB.rollback()
+        finally:
+            LOCK.release()
+        return False
+
+
+class ApiError(Exception):
+    pass
+
+
+class NotFound(Exception):
+    pass
+
+
+def today():
+    return dt.datetime.now(RESET_TZ).date().isoformat()
+
+
+def next_reset_ms():
+    now = dt.datetime.now(RESET_TZ)
+    nxt = (now + dt.timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
+    return int(nxt.timestamp() * 1000)
+
+
+def ensure_player(db, uid, name):
+    if db.execute('SELECT id FROM players WHERE id=?', (uid,)).fetchone() is None:
+        db.execute('INSERT INTO players(id,name,bal) VALUES(?,?,?)', (uid, name, START_BAL))
+    else:
+        db.execute('UPDATE players SET name=? WHERE id=?', (name, uid))
+
+
+def balance(db, uid):
+    return db.execute('SELECT bal FROM players WHERE id=?', (uid,)).fetchone()['bal']
+
+
+def log(db, uid, typ, text, amt, extra=None):
+    db.execute('INSERT INTO history(player,t,type,text,amt,extra) VALUES(?,?,?,?,?,?)',
+               (uid, int(time.time() * 1000), typ, text, int(amt), extra))
+    db.execute('DELETE FROM history WHERE player=? AND id NOT IN '
+               '(SELECT id FROM history WHERE player=? ORDER BY id DESC LIMIT ?)', (uid, uid, HISTORY_KEEP))
+
+
+def view(db, uid):
+    p = db.execute('SELECT name,bal,last_daily FROM players WHERE id=?', (uid,)).fetchone()
+    inv = [dict(r) for r in db.execute('SELECT uid,k FROM items WHERE player=? ORDER BY uid', (uid,))]
+    hist = [dict(r) for r in db.execute(
+        'SELECT t,type,text,amt,extra FROM history WHERE player=? ORDER BY id DESC LIMIT ?', (uid, HISTORY_KEEP))]
+    return {'me': {'name': p['name'], 'bal': p['bal'], 'canDaily': p['last_daily'] != today(),
+                   'nextReset': next_reset_ms()},
+            'inv': inv, 'hist': hist}
+
+
+# ---------- operations (all run inside tx)
+def op_daily(db, uid):
+    if db.execute('SELECT last_daily FROM players WHERE id=?', (uid,)).fetchone()['last_daily'] == today():
+        raise ApiError('Daily reward is already claimed. The next one unlocks at midnight.')
+    db.execute('UPDATE players SET bal=bal+?, last_daily=? WHERE id=?', (DAILY, today(), uid))
+    log(db, uid, 'daily', 'Daily reward', DAILY)
+    return {}
+
+
+def op_buy(db, uid, k):
+    k = int(k)
+    if not 0 <= k < len(CATALOG):
+        raise ApiError('Unknown skin.')
+    price = CATALOG[k]['price']
+    bal = balance(db, uid)
+    if bal < price:
+        raise ApiError(f'Not enough SILVER: you need {price - bal} more.')
+    db.execute('UPDATE players SET bal=bal-? WHERE id=?', (price, uid))
+    db.execute('INSERT INTO items(player,k) VALUES(?,?)', (uid, k))
+    log(db, uid, 'buy', f'Bought {item_name(k)}', -price)
+    return {}
+
+
+def op_sell(db, uid, uids):
+    if not isinstance(uids, list) or not uids:
+        raise ApiError('Select at least one skin to sell.')
+    ids = sorted({int(u) for u in uids})
+    q = ','.join('?' * len(ids))
+    rows = db.execute(f'SELECT uid,k FROM items WHERE player=? AND uid IN ({q})', (uid, *ids)).fetchall()
+    if len(rows) != len(ids):
+        raise ApiError('Some of these skins are no longer in your inventory.')
+    total = sum(sell_value(r['k']) for r in rows)
+    db.execute(f'DELETE FROM items WHERE player=? AND uid IN ({q})', (uid, *ids))
+    db.execute('UPDATE players SET bal=bal+? WHERE id=?', (total, uid))
+    names = [item_name(r['k']) for r in rows]
+    label = f"Sold {len(rows)} skin{'s' if len(rows) > 1 else ''}: " + ', '.join(names[:3]) + ('…' if len(names) > 3 else '')
+    log(db, uid, 'sell', label, total)
+    return {'gained': total}
+
+
+def pick_target(stake, pct):
+    """Most expensive skin that is worth more than the stake and keeps expected value <= 95% of the stake."""
+    want = stake * EDGE / (pct / 100)
+    best = None
+    for i, it in enumerate(CATALOG):  # sorted by price
+        if stake < it['price'] <= want:
+            best = i
+    return best
+
+
+def op_upgrade(db, uid, item_uid, pct, extra):
+    if not isinstance(item_uid, (int, str)):
+        raise ApiError('Choose a skin from your inventory.')
+    item_uid = int(item_uid)
+    pct = round(float(pct), 2)
+    extra = int(extra or 0)
+    if not MINP <= pct <= MAXP:
+        raise ApiError(f'Chance must be between {MINP:g}% and {MAXP:g}%.')
+    if extra < 0:
+        raise ApiError('Extra SILVER cannot be negative.')
+    row = db.execute('SELECT uid,k FROM items WHERE player=? AND uid=?', (uid, item_uid)).fetchone()
+    if row is None:
+        raise ApiError('Choose a skin from your inventory.')
+    if extra > balance(db, uid):
+        raise ApiError('Not enough SILVER for this stake.')
+    stake = CATALOG[row['k']]['price'] + extra
+    target = pick_target(stake, pct)
+    if target is None:
+        raise ApiError('No skin matches this chance. Lower the chance or add SILVER.')
+    # The outcome is drawn here, before anything is shown to the player.
+    roll = secrets.randbelow(1_000_000) / 10_000          # uniform 0.0000 .. 99.9999
+    win = roll < pct
+    db.execute('DELETE FROM items WHERE uid=?', (item_uid,))
+    db.execute('UPDATE players SET bal=bal-? WHERE id=?', (extra, uid))
+    if win:
+        db.execute('INSERT INTO items(player,k) VALUES(?,?)', (uid, target))
+    text = f"{item_name(row['k'])}{f' + {extra} SILVER' if extra else ''} → {item_name(target)}"
+    log(db, uid, 'win' if win else 'lose', text, 0 if win else -extra,
+        f"Chance {pct:g}% · roll {roll:.2f} · {'WIN' if win else 'LOSE'}")
+    return {'result': {'win': win, 'roll': roll, 'pct': pct, 'stake': stake, 'extra': extra,
+                       'source': row['k'], 'target': target}}
+
+
+def dispatch(db, uid, op, body):
+    if op == 'state':
+        return {'cat': [{'name': c['name'], 'cat': c['cat'], 'rar': c['rar'], 'price': c['price']} for c in CATALOG],
+                'cfg': {'daily': DAILY, 'maxPct': MAXP, 'minPct': MINP, 'sell': SELL, 'edge': EDGE,
+                        'cats': CATS, 'rarity': RARITY}}
+    if op == 'daily':
+        return op_daily(db, uid)
+    if op == 'buy':
+        return op_buy(db, uid, body.get('k'))
+    if op == 'sell':
+        return op_sell(db, uid, body.get('uids'))
+    if op == 'upgrade':
+        return op_upgrade(db, uid, body.get('uid'), body.get('pct'), body.get('extra'))
+    raise NotFound(op)
+
+
+# ---------- HTTP
+class Handler(BaseHTTPRequestHandler):
+    server_version = 'DUSTUPGRADE'
+
+    def log_message(self, *args):
+        pass
+
+    def _send(self, code, data, ctype):
+        self.send_response(code)
+        self.send_header('Content-Type', ctype)
+        self.send_header('Content-Length', str(len(data)))
+        self.send_header('Cache-Control', 'no-store')
+        self.end_headers()
+        self.wfile.write(data)
+
+    def send_json(self, code, obj):
+        self._send(code, json.dumps(obj, ensure_ascii=False).encode(), 'application/json; charset=utf-8')
+
+    def do_GET(self):
+        path = urllib.parse.urlparse(self.path).path
+        if path in ('/', '/index.html'):
+            try:
+                with open(os.path.join(HERE, 'index.html'), 'rb') as f:
+                    return self._send(200, f.read(), 'text/html; charset=utf-8')
+            except OSError:
+                return self._send(500, b'index.html is missing', 'text/plain; charset=utf-8')
+        if path == '/health':
+            return self._send(200, b'ok', 'text/plain')
+        self._send(404, b'not found', 'text/plain')
+
+    def do_POST(self):
+        path = urllib.parse.urlparse(self.path).path
+        if path.startswith('/api/'):
+            return self.api(path[5:])
+        self._send(404, b'not found', 'text/plain')
+
+    def api(self, op):
+        user = verify_init(self.headers.get('X-Init-Data', ''))
+        if user is None:
+            return self.send_json(401, {'error': 'Open DUSTUPGRADE from Telegram.'})
+        try:
+            length = int(self.headers.get('Content-Length') or 0)
+            body = json.loads(self.rfile.read(length) or b'{}') if length else {}
+            if not isinstance(body, dict):
+                raise ValueError('body')
+            uid = int(user['id'])
+            name = str(user.get('first_name') or user.get('username') or 'Player')[:24]
+            with tx() as db:
+                ensure_player(db, uid, name)
+                extra = dispatch(db, uid, op, body)
+                res = view(db, uid)
+            res.update(extra or {})
+            self.send_json(200, res)
+        except ApiError as e:
+            self.send_json(400, {'error': str(e)})
+        except NotFound:
+            self.send_json(404, {'error': 'unknown action'})
+        except (ValueError, TypeError, KeyError):
+            self.send_json(400, {'error': 'bad request'})
+        except Exception:
+            traceback.print_exc()
+            self.send_json(500, {'error': 'server error'})
+
+
+# ---------- Telegram bot (long polling, no extra packages)
+WELCOME = ('DUSTUPGRADE: collect skins, buy and sell them, and upgrade them on a probability wheel.\n'
+           'Your Telegram account is your account, so there is nothing to sign up for.')
+
+
+def tg(method, payload):
+    req = urllib.request.Request(f'https://api.telegram.org/bot{BOT_TOKEN}/{method}',
+                                 data=json.dumps(payload).encode(), headers={'Content-Type': 'application/json'})
+    with urllib.request.urlopen(req, timeout=70) as r:
+        return json.loads(r.read().decode())
+
+
+def handle_update(upd):
+    msg = upd.get('message') or {}
+    chat_id = (msg.get('chat') or {}).get('id')
+    if not chat_id:
+        return
+    if not PUBLIC_URL.startswith('https://'):
+        tg('sendMessage', {'chat_id': chat_id, 'text': 'The game server is not set up yet (PUBLIC_URL must be https).'})
+        return
+    text = (msg.get('text') or '').strip()
+    if text.startswith('/'):
+        tg('sendMessage', {'chat_id': chat_id, 'text': WELCOME,
+                           'reply_markup': {'inline_keyboard': [[{'text': '▶ Play DUSTUPGRADE',
+                                                                  'web_app': {'url': PUBLIC_URL}}]]}})
+    else:
+        tg('sendMessage', {'chat_id': chat_id, 'text': 'Send /start to open the game.'})
+
+
+def poll():
+    offset = 0
+    while True:
+        try:
+            res = tg('getUpdates', {'offset': offset, 'timeout': 50, 'allowed_updates': ['message']})
+            for upd in res.get('result', []):
+                offset = upd['update_id'] + 1
+                try:
+                    handle_update(upd)
+                except Exception:
+                    traceback.print_exc()
+        except Exception as e:
+            print('bot: polling error:', e)
+            time.sleep(5)
+
+
+if __name__ == '__main__':
+    init_db()
+    if BOT_TOKEN and not os.environ.get('NO_BOT'):
+        threading.Thread(target=poll, daemon=True).start()
+        print('bot: started')
+    else:
+        print('bot: disabled (set BOT_TOKEN to enable)')
+    print(f'DUSTUPGRADE listening on port {PORT}')
+    ThreadingHTTPServer(('0.0.0.0', PORT), Handler).serve_forever()
